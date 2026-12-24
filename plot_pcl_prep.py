@@ -5,13 +5,23 @@ Date: 2024-010-26
 
 In VS Code, run these cells in order using Run Cell (Shift+Enter).
 Edit the bag settings and read/filter cells to select a timestamp and plot options.
+Each frame saves a PNG in png/ and an interactive HTML plot in html/, with
+layer controls, zoom and pan. The output folder also contains run.log and
+summary.json.
+Frame plots include the KF validation trajectory, which can include future poses.
+KF is also used to place the cloud, so this is not independent GNSS validation.
+Minimum KF-to-transformed-EOR separation is sampled at separation_step_seconds and saved
+as a CSV and a single trend PNG; frame PNG/HTML plots use timestamp_step_seconds.
+Existing summary and CSV field names containing "gnss" hold KF values.
 
 Install dependencies:
     python -m pip install rosbags numpy matplotlib scipy scikit-image ipympl
 
-Relative timestamps are seconds from the start of the entire bag. Point clouds
+Set mcap_file_path and metadata_path separately. Only the selected MCAP is read;
+metadata validates that its filename belongs to the recording. Relative timestamps
+are seconds from the start of the selected MCAP. Point clouds
 within a window ending at the requested timestamp are concatenated, then placed
-in the world frame using the last GNSS pose strictly before each cloud timestamp.
+in the world frame using the last KF pose strictly before each cloud timestamp.
 The cloud is split by lines following each end-of-row pose's local X-axis.
 End-of-row poses are extrapolated at each edge using the nearest pair's spacing
 until the cloud is covered or the configured cross-row extension limit is reached.
@@ -19,6 +29,7 @@ Segmentation excludes points more than the configured distance after the
 end-of-row line, measured in the positive local X direction.
 Projected starts farther than the configured XY distance from every end-of-row
 point (including extrapolated points) are excluded before start-line fitting.
+The SOV line extends 5 m at each end for display only.
 Line fitting caps dense XY cells using fitting_voxel_size and
 fitting_max_points_per_voxel. Sparse cells, density searches, and plotting
 retain original points. Set downsample_fitting=False for unsampled fitting.
@@ -26,6 +37,7 @@ retain original points. Set downsample_fitting=False for unsampled fitting.
 
 import argparse
 import atexit
+import sys
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -36,8 +48,26 @@ matplotlib.use("module://ipympl.backend_nbagg")
 import matplotlib.pyplot as plt
 plt.style.use('dark_background')
 import numpy as np
+try:
+    from pernav_plot_outputs import (
+        add_interactive_legend, make_frame_summary, plot_gnss_trajectory, save_interactive_html,
+        save_separation_trend, separation_schedule, write_run_summary,
+    )
+except ModuleNotFoundError as error:
+    if error.name != "pernav_plot_outputs":
+        raise
+    from Edward.pernav_plot_outputs import (
+        add_interactive_legend, make_frame_summary, plot_gnss_trajectory, save_interactive_html,
+        save_separation_trend, separation_schedule, write_run_summary,
+    )
 from rosbags.highlevel import AnyReader
 from rosbags.typesys import Stores, get_typestore
+try:
+    from pernav_bag_input import validate_bag_input
+except ModuleNotFoundError as error:
+    if error.name != "pernav_bag_input":
+        raise
+    from Edward.pernav_bag_input import validate_bag_input
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 import skimage as ski
@@ -89,8 +119,6 @@ def load_cloud_window(bag_path, end_timestamp_ns, window_duration_ns, time_base)
     Each XYZ array has shape (N, 3); all timestamps use bag recording time.
     """
     bag_path = Path(bag_path)
-    if not bag_path.is_dir():
-        raise ValueError(f"Bag directory does not exist: {bag_path}")
     if window_duration_ns <= 0:
         raise ValueError("Cloud window duration must be positive.")
     typestore = get_typestore(Stores.ROS2_HUMBLE)
@@ -161,7 +189,7 @@ def load_cloud_window(bag_path, end_timestamp_ns, window_duration_ns, time_base)
                     raise ValueError(f"No lidar-to-rearAxle pose is available at cloud timestamp {record_ns}.")
                 xyz_parts[index] = transform_points(xyz_parts[index], lidar_poses[pose_index].transform)
             cloud_frame = "rearAxle"
-        return xyz_parts, cloud_frame, record_times, reader.start_time, window_start_ns, window_end_ns
+        return xyz_parts, cloud_frame, record_times, reader.start_time, reader.end_time, window_start_ns, window_end_ns
 
 
 # Load all GNSS poses in a bounded window
@@ -174,8 +202,6 @@ def load_gnss_window(bag_path, window_start_ns, window_end_ns):
     them or interpolate poses. No records outside the window are loaded.
     """
     bag_path = Path(bag_path)
-    if not bag_path.is_dir():
-        raise ValueError(f"Bag directory does not exist: {bag_path}")
     with AnyReader([bag_path], default_typestore=get_typestore(Stores.ROS2_HUMBLE)) as reader:
         connections = [connection for connection in reader.connections if connection.topic == gnss_topic]
         if not connections:
@@ -215,8 +241,6 @@ def load_nearest_end_of_row(bag_path, target_ns):
     These are the recorded GNSS-based poses, with no KF correction.
     """
     bag_path = Path(bag_path)
-    if not bag_path.is_dir():
-        raise ValueError(f"Bag directory does not exist: {bag_path}")
     with AnyReader([bag_path], default_typestore=get_typestore(Stores.ROS2_HUMBLE)) as reader:
         connections = [connection for connection in reader.connections if connection.topic == end_of_row_topic]
         if not connections:
@@ -396,8 +420,11 @@ def exclude_chassis_points(
 
 
 
+# Maximum cloud distance onto the headland [m].
+MAX_DISTANCE_AFTER_END_OF_ROW = 2.0
+
 # Segment a cloud along the end-of-row poses' local X-axes
-def segment_cloud_by_end_of_row_x(xyz_world, end_of_row_xyz, orientations, max_distance_after_end_of_row=2.0):
+def segment_cloud_by_end_of_row_x(xyz_world, end_of_row_xyz, orientations, max_distance_after_end_of_row=MAX_DISTANCE_AFTER_END_OF_ROW):
     """Split XY into bands, clipping after the interpolated end-of-row line.
 
     The limit is in metres along positive local X. Excluded points get ID -1
@@ -988,7 +1015,7 @@ def process_world_cloud(xyz_world, gnss_position, recorded_end_of_row_xyz, orien
     )
     midpoints = midpoints_between_points(end_of_row_xyz)
     segments, ids, boundaries, origin, direction = segment_cloud_by_end_of_row_x(
-        xyz_world, end_of_row_xyz, orientations, max_distance_after_end_of_row
+        xyz_world, end_of_row_xyz, orientations
     )
     segments, ids, fov_excluded_segments = exclude_segments_near_lidar_fov(
         segments, ids, gnss_position, gnss_heading, distance=segment_fov_distance,
@@ -1093,15 +1120,65 @@ def process_world_cloud(xyz_world, gnss_position, recorded_end_of_row_xyz, orien
 ################################### PARAMETERS ############################################
 ###########################################################################################
 
-# Load bag folder and topic
-#bag_folder = "/home/burak.erdogan/Desktop/Projects/Pernav/data/Linden/transfer_593112_files_aa814d31/SPE_2026-06-11_LindenReplay/2026-06-11_10-46-10/rosbag2_2026_09_14-15_52_20"
-bag_folder = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-09-30_16-40-44/rosbag2_min4_to_min9/rosbag2_min4_to_min9_30s_to_120s_exact"
-#bag_folder = "C:\\Users\\edward.kikken\\OneDrive - Flanders Make vzw\\Documenten\\66_PERNAV\\Jetson_logs\\2026-10-13_17-07-26"
-#bag_folder = "/home/burak.erdogan/Desktop/Projects/Pernav/data/fixed_data/first_90s"
-#bag_folder = "/home/burak.erdogan/Desktop/Projects/Pernav/data/fixed_data"
+# Select an MCAP file and its recording metadata.
+
+## test1
+#mcap_file_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-09-30_16-40-44/rosbag2_min4_to_min9/rosbag2_min4_to_min9_30s_to_120s_exact/rosbag2_min4_to_min9_30s_to_120s_exact_0.mcap"
+#metadata_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-09-30_16-40-44/rosbag2_min4_to_min9/rosbag2_min4_to_min9_30s_to_120s_exact/metadata.yaml"
+#timestamp_start_seconds = 30
+#timestamp_end_seconds = 45
+
+## test2
+# mcap_file_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/fixed_data/rosbag2_2026_10_28-14_30_56_0.mcap"
+# metadata_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/fixed_data/metadata.yaml"
+# timestamp_start_seconds = 200
+# timestamp_end_seconds = 215
+
+##test3
+#mcap_file_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/Linden/transfer_593112_files_aa814d31/SPE_2026-06-11_LindenReplay/2026-06-11_10-46-10/rosbag2_2026_09_14-15_52_20/rosbag2_2026_09_14-15_52_20_0.mcap"
+#metadata_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/Linden/transfer_593112_files_aa814d31/SPE_2026-06-11_LindenReplay/2026-06-11_10-46-10/rosbag2_2026_09_14-15_52_20/metadata.yaml"
+#timestamp_start_seconds = 205
+#timestamp_end_seconds = 215
+
+##test4
+# mcap_file_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-10-13_17-07-26/rosbag2/rosbag2_0.mcap"
+# metadata_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-10-13_17-07-26/rosbag2/metadata.yaml"
+# timestamp_start_seconds = 35
+# timestamp_end_seconds = 48
+
+##test5
+# mcap_file_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-10-13_17-07-26/rosbag2/rosbag2_1.mcap"
+# metadata_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-10-13_17-07-26/rosbag2/metadata.yaml"
+# timestamp_start_seconds = 12
+# timestamp_end_seconds = 24
+
+##test6
+# mcap_file_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-10-13_17-07-26/rosbag2/rosbag2_3.mcap"
+# metadata_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-10-13_17-07-26/rosbag2/metadata.yaml"
+# timestamp_start_seconds = 18
+# timestamp_end_seconds = 32
+
+##test7
+# mcap_file_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-10-13_17-07-26/rosbag2/rosbag2_4.mcap"
+# metadata_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-10-13_17-07-26/rosbag2/metadata.yaml"
+# timestamp_start_seconds = 11
+# timestamp_end_seconds = 26
+
+##test8
+# mcap_file_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-11-03_15-02-49/rosbag2/rosbag2_0.mcap"
+# metadata_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-11-03_15-02-49/rosbag2/metadata.yaml"
+# timestamp_start_seconds = 345
+# timestamp_end_seconds = 360
+
+##test9
+mcap_file_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-11-05_13-57-26/rosbag2/rosbag2_0.mcap"
+metadata_path = "/home/burak.erdogan/Desktop/Projects/Pernav/data/2026-11-05_13-57-26/rosbag2/metadata.yaml"
+timestamp_start_seconds = 68
+timestamp_end_seconds = 90
+
 bag_topic = "/pcl_prep"
 lidar_pose_topic = "/pose_lidar2rearAxle"
-gnss_topic = "/pose_rearAxle2worldGNSS" 
+gnss_topic = "/pose_rearAxle2worldKF"
 end_of_row_topic = "/end_of_row"
 NANOSECONDS = 1_000_000_000
 enable_chassis_exclusion = True
@@ -1110,33 +1187,37 @@ chassis_exclusion_x_max = 4.2
 chassis_exclusion_y_min = -1.0
 chassis_exclusion_y_max = 1.0
 
-# min4 - min9 = 30 - 45
-# fixed data timestamps = 238 - 246
-# linden 10_46 2026_09_14 = 205 - 215
-# time and stitching window settings
-timestamp_start_seconds = 30
-timestamp_end_seconds = 45
-timestamp_step_seconds = 1
-gnss_validation_half_interval_seconds = "10.0"
-bag_name = Path(bag_folder).name
+
+timestamp_step_seconds = 0.5
+separation_step_seconds = 0.5
+gnss_validation_half_interval_seconds = "15.0"
+validate_bag_input(mcap_file_path, metadata_path)
+bag_name = Path(mcap_file_path).name
 results_folder = Path("results") / (
-    f"{bag_name}_{timestamp_start_seconds:g}s_to_{timestamp_end_seconds:g}s"
+    f"{bag_name}_{timestamp_start_seconds:g}s_to_{timestamp_end_seconds:g}s_base_kf_pose"
 )
 results_folder.mkdir(parents=True, exist_ok=True)
+png_folder = results_folder / "png"
+html_folder = results_folder / "html"
+png_folder.mkdir(exist_ok=True)
+html_folder.mkdir(exist_ok=True)
 log_file = (results_folder / "run.log").open("w", encoding="utf-8")
 atexit.register(log_file.close)
-for timestamp_seconds in range(
+run_summary = None
+summary_path = results_folder / "summary.json"
+separation_samples = []
+for timestamp_seconds, sample_separation, plot_frame in separation_schedule(
     timestamp_start_seconds,
-    timestamp_end_seconds + 1,
+    timestamp_end_seconds,
+    separation_step_seconds,
     timestamp_step_seconds,
-):  # process one output image per second
-    if timestamp_seconds != timestamp_start_seconds:
+):
+    if separation_samples:
         log_print("-" * 80)
-    timestamp_seconds = f"{timestamp_seconds:.1f}"
     window_duration_seconds = "0.5"  #  [s]
     time_base = "relative"
-    save_path = str(results_folder / (timestamp_seconds.replace(".", "_") + ".png"))
-    show_plot = False
+    save_path = str(png_folder / (timestamp_seconds.replace(".", "_") + ".png"))
+    show_plot = "ipykernel" in sys.modules
     log_print(f"Processing timestamp: {timestamp_seconds}")
 
     # Parameters for start point detection
@@ -1144,8 +1225,8 @@ for timestamp_seconds in range(
     start_point_neighbor_radius = 0.25  # radius to search for neighboring points when detecting start points
     margin_end_of_row = 2.0  # margin around original EoR to look for SoR
     max_end_of_row_extension_distance = 10.0  # how far do we extrapolate the end of row points?
-    segment_fov_distance = 1.0  # exclude a segment if any point is this close to an FOV boundary
-    margin_fov_distance = 1.0   # minimum start distance from an FOV boundary
+    segment_fov_distance = 0.5  # exclude a segment if any point is this close to an FOV boundary
+    margin_fov_distance = 0.5   # minimum start distance from an FOV boundary
     lidar_fov_angle_deg = 120.0  # total horizontal field of view, centered on GNSS heading
     retained_percentile = 0.99  # percentile of points to retain after RANSAC fitting
     downsample_fitting = True
@@ -1154,15 +1235,54 @@ for timestamp_seconds in range(
     max_RANSAC_trials = 2
 
     start_point_max_end_of_row_distance = margin_end_of_row  # how far away a start point can be from the nearest end-of-row point
-    max_distance_after_end_of_row = 0.5 # maximum allowed distance that the pointcloud can go onto the headland
+    sor_plot_extension_distance = 5.0  # plotting-only endpoint extension [m]
+
+    if run_summary is None:
+        run_summary = {
+            "settings": {
+                "mcap_file_path": mcap_file_path,
+                "metadata_path": metadata_path,
+                "topics": {"point_cloud": bag_topic, "gnss": gnss_topic, "end_of_row": end_of_row_topic},
+                "timestamp_start_seconds": timestamp_start_seconds,
+                "timestamp_end_seconds": timestamp_end_seconds,
+                "timestamp_step_seconds": timestamp_step_seconds,
+                "separation_step_seconds": separation_step_seconds,
+                "time_base": time_base,
+                "cloud_window_seconds": float(window_duration_seconds),
+                "gnss_validation_half_interval_seconds": float(gnss_validation_half_interval_seconds),
+                "chassis_exclusion": {
+                    "enabled": enable_chassis_exclusion,
+                    "x_min_m": chassis_exclusion_x_min, "x_max_m": chassis_exclusion_x_max,
+                    "y_min_m": chassis_exclusion_y_min, "y_max_m": chassis_exclusion_y_max,
+                },
+                "start_point_min_neighbors": start_point_min_neighbors,
+                "start_point_neighbor_radius_m": start_point_neighbor_radius,
+                "start_point_max_end_of_row_distance_m": start_point_max_end_of_row_distance,
+                "max_end_of_row_extension_distance_m": max_end_of_row_extension_distance,
+                "segment_fov_distance_m": segment_fov_distance,
+                "start_fov_margin_m": margin_fov_distance,
+                "lidar_fov_angle_deg": lidar_fov_angle_deg,
+                "line_fit_method": "RANSAC",
+                "ransac_retained_percentile": retained_percentile,
+                "ransac_max_trials": max_RANSAC_trials,
+                "downsample_fitting": downsample_fitting,
+                "fitting_voxel_size_m": fitting_voxel_size,
+                "fitting_max_points_per_voxel": fitting_max_points_per_voxel,
+                "max_distance_after_end_of_row_m": MAX_DISTANCE_AFTER_END_OF_ROW,
+                "sor_plot_extension_distance_m": sor_plot_extension_distance,
+                "sor_line_method": "robust_least_squares",
+            },
+            "frames": [],
+        }
+        write_run_summary(summary_path, run_summary)
 
     ##########################################################################################
     ################################### START OF ALGORITHM #####################################
     ############################################################################################
     """Run the configured single-timestamp workflow."""
     window_ns = timestamp_nanoseconds(window_duration_seconds)
-    clouds, frame, times, bag_start_ns, lower, upper = load_cloud_window(
-        bag_folder, timestamp_nanoseconds(timestamp_seconds), window_ns, time_base
+    clouds, frame, times, bag_start_ns, bag_end_ns, lower, upper = load_cloud_window(
+        mcap_file_path, timestamp_nanoseconds(timestamp_seconds), window_ns, time_base
     )
     if enable_chassis_exclusion:
         if frame != "rearAxle":
@@ -1181,14 +1301,14 @@ for timestamp_seconds in range(
         ]
     # Include earlier poses so the first cloud in the selected window can use
     # the latest pose strictly before its recording timestamp.
-    poses, pose_times = load_gnss_window(bag_folder, bag_start_ns, upper)
+    poses, pose_times = load_gnss_window(mcap_file_path, bag_start_ns, upper)
     gnss_path_start_ns = max(
         bag_start_ns,
         upper - timestamp_nanoseconds(gnss_validation_half_interval_seconds),
     )
-    gnss_path_end_ns = upper + timestamp_nanoseconds(gnss_validation_half_interval_seconds)
+    gnss_path_end_ns = min(bag_end_ns - 1, upper + timestamp_nanoseconds(gnss_validation_half_interval_seconds))
     gnss_path_poses, gnss_path_times = load_gnss_window(
-        bag_folder,
+        mcap_file_path,
         gnss_path_start_ns,
         gnss_path_end_ns,
     )
@@ -1199,7 +1319,7 @@ for timestamp_seconds in range(
     xyz, selected_times = cloud_window_in_world(clouds, times, frame, poses, pose_times)
     gnss_pose = poses[int(np.argmin(np.abs(pose_times - upper)))]
     gnss = gnss_pose.transform.translation
-    ends, _, orientations = load_nearest_end_of_row(bag_folder, upper)
+    ends, _, orientations = load_nearest_end_of_row(mcap_file_path, upper)
     forward_points = cloud_in_world(
         np.array([[0., 0., 0.], [1., 0., 0.]]), "rearAxle", gnss_pose
     )
@@ -1210,8 +1330,8 @@ for timestamp_seconds in range(
     result = process_world_cloud(xyz, gnss, ends, orientations, gnss_heading)
     log_print(f"Point clouds: {len(clouds)}; segments: {len(result['segments'])}; "
         f"starts: {len(result['segment_starts'])}")
-    log_print(f"Maximum cloud-to-GNSS offset: "
-        f"{np.max(np.asarray(times) - selected_times) / NANOSECONDS:.3f} s")
+    max_gnss_offset_s = float(np.max(np.asarray(times) - selected_times) / NANOSECONDS)
+    log_print(f"Maximum cloud-to-KF offset: {max_gnss_offset_s:.3f} s")
     for index, point, neighbors, density in result["segment_starts"]:
         log_print(f"Segment {index} start: {point}; neighbors: {neighbors}; density passed: {density}")
     path_start_points = result["path_start_points"]
@@ -1229,6 +1349,7 @@ for timestamp_seconds in range(
     minimum_error_m = None
     nearest_path_xy = None
     nearest_transformed_end_xy = None
+    transformed_end_nearest_time_s = None
     if transformed_ends is not None and len(transformed_ends) and len(gnss_path):
         distances, nearest_end_indices = cKDTree(transformed_ends[:, :2]).query(gnss_path[:, :2])
         nearest_path_index = int(np.argmin(distances))
@@ -1236,18 +1357,21 @@ for timestamp_seconds in range(
         minimum_error_m = float(distances[nearest_path_index])
         nearest_path_xy = gnss_path[nearest_path_index, :2]
         nearest_transformed_end_xy = transformed_ends[nearest_end_index, :2]
-        nearest_path_time_s = (
+        transformed_end_nearest_time_s = float((
             gnss_path_times[nearest_path_index] - bag_start_ns
-        ) / NANOSECONDS
-        log_print(f"Minimum GNSS-path-to-transformed-end-of-row distance: "
-            f"{minimum_error_m:.3f} m at t={nearest_path_time_s:.3f} s")
-        log_print(f"Nearest XY pair (GNSS -> transformed end-of-row): "
+        ) / NANOSECONDS)
+        log_print(f"Minimum KF-path-to-transformed-end-of-row distance: "
+            f"{minimum_error_m:.3f} m at t={transformed_end_nearest_time_s:.3f} s")
+        log_print(f"Nearest XY pair (KF -> transformed end-of-row): "
             f"{nearest_path_xy} -> {nearest_transformed_end_xy}")
     else:
-        log_print("Minimum GNSS-path-to-transformed-end-of-row distance unavailable.")
+        log_print("Minimum KF-path-to-transformed-end-of-row distance unavailable.")
+    if sample_separation:
+        separation_samples.append((timestamp_seconds, minimum_error_m, transformed_end_nearest_time_s))
     minimum_path_entrance_error_m = None
     nearest_gnss_to_path_xy = None
     nearest_path_entrance_xy = None
+    entrance_nearest_time_s = None
     if len(path_start_points) and len(gnss_path):
         distances, nearest_entrance_indices = cKDTree(
             path_start_points[:, :2]
@@ -1257,25 +1381,35 @@ for timestamp_seconds in range(
         minimum_path_entrance_error_m = float(distances[nearest_gnss_index])
         nearest_gnss_to_path_xy = gnss_path[nearest_gnss_index, :2]
         nearest_path_entrance_xy = path_start_points[nearest_entrance_index, :2]
-        nearest_path_time_s = (
+        entrance_nearest_time_s = float((
             gnss_path_times[nearest_gnss_index] - bag_start_ns
-        ) / NANOSECONDS
-        log_print(f"Minimum GNSS-path-to-path-entrance distance: "
-            f"{minimum_path_entrance_error_m:.3f} m at t={nearest_path_time_s:.3f} s")
-        log_print(f"Nearest XY pair (GNSS -> path entrance): "
+        ) / NANOSECONDS)
+        log_print(f"Minimum KF-path-to-path-entrance distance: "
+            f"{minimum_path_entrance_error_m:.3f} m at t={entrance_nearest_time_s:.3f} s")
+        log_print(f"Nearest XY pair (KF -> path entrance): "
             f"{nearest_gnss_to_path_xy} -> {nearest_path_entrance_xy}")
     else:
-        log_print("Minimum GNSS-path-to-path-entrance distance unavailable.")
+        log_print("Minimum KF-path-to-path-entrance distance unavailable.")
 
+    if not plot_frame:
+        continue
 
     ##########################################################################################
     ################################### START OF PLOTTING #####################################
     ############################################################################################  
 
-    figure = plt.figure(figsize=(12, 12), constrained_layout=True)
+    if show_plot:
+        with plt.ioff():
+            figure = plt.figure(figsize=(17, 12), constrained_layout=True)
+    else:
+        figure = plt.figure(figsize=(17, 12), constrained_layout=True)
     figure.set_layout_engine(None)
-    axes = figure.add_axes([0.08, 0.09, 0.78, 0.84])
-    colorbar_axes = figure.add_axes([0.89, 0.09, 0.02, 0.84])
+    axes = figure.add_axes([0.06, 0.09, 0.55, 0.84])
+    colorbar_axes = figure.add_axes([0.63, 0.09, 0.015, 0.84])
+    layers = {}
+
+    def add_layer(label, *artists):
+        layers.setdefault(label, []).extend(artists)
 
     # pcl segmentation plot
     xyz = result["xyz_world"]
@@ -1287,11 +1421,13 @@ for timestamp_seconds in range(
         cmap=plt.get_cmap("tab20", segment_count), vmin=-0.5, vmax=segment_count - 0.5,
         linewidths=0, rasterized=True,
     )
+    add_layer("Segmented point cloud", scatter, colorbar_axes)
     if np.any(~segmented):
-        axes.scatter(
+        excluded = axes.scatter(
             xyz[~segmented, 0], xyz[~segmented, 1], s=1, color="dimgray",
             linewidths=0, label="Excluded by end-of-row or segment FOV limit",
         )
+        add_layer("Excluded points", excluded)
     axes.set_aspect("equal", adjustable="box")
     axes.set_xlabel("World X [m]")
     axes.set_ylabel("World Y [m]")
@@ -1301,27 +1437,29 @@ for timestamp_seconds in range(
     )
     axes.grid(True, alpha=0.25)
     figure.colorbar(scatter, cax=colorbar_axes, ticks=range(segment_count), label="End-of-row segment")
-    axes.legend(loc="upper right", fontsize=8)
     # axes.set_xlim(gnss.x - 15.0 - 0.0, gnss.x + 15.0 - 0.0)
     # axes.set_ylim(gnss.y - 15.0 - 0.0, gnss.y + 15.0 - 0.0)
     axes.set_xlim(gnss.x - 15.0 - 0.0, gnss.x + 15.0 - 0.0)
     axes.set_ylim(gnss.y - 15.0 - 10.0, gnss.y + 15.0 - 10.0)
 
-    # Keep the GNSS path available for diagnostics, but do not draw it on the
-    # point-cloud plot. The path may cover a different time window than the
-    # selected cloud and unnecessarily expand the plot limits.
+    if len(gnss_path):
+        trajectory = plot_gnss_trajectory(axes, gnss_path)
+        trajectory.set_label("KF trajectory (validation window)")
+        add_layer("KF trajectory (validation window)", trajectory)
     if minimum_error_m is not None:
-        axes.plot(
+        separation, = axes.plot(
             [nearest_path_xy[0], nearest_transformed_end_xy[0]],
             [nearest_path_xy[1], nearest_transformed_end_xy[1]],
             color="gold", linestyle=":", linewidth=2, zorder=9,
             label=f"Minimum separation: {minimum_error_m:.2f} m",
         )
+        add_layer(f"Minimum separation: {minimum_error_m:.2f} m", separation)
 
     # GNSS and LiDAR origin plot
     gnss = result["gnss_position"]
-    axes.scatter([gnss.x], [gnss.y], marker="*", s=500, color="white",
-                edgecolors="black", zorder=4, label="rearAxleGNSS at cloud time")
+    gnss_marker = axes.scatter([gnss.x], [gnss.y], marker="*", s=500, color="white",
+                               edgecolors="black", zorder=4, label="rearAxleKF at cloud time")
+    add_layer("rearAxleKF at cloud time", gnss_marker)
     heading = result["gnss_heading"]
 
     # EoR segment starts and end-of-row points
@@ -1332,45 +1470,45 @@ for timestamp_seconds in range(
         (result["midpoints"], "D", "cyan", "Midpoints between end-of-row points"),
     ):
         if len(points):
-            axes.scatter(points[:, 0], points[:, 1], marker=marker, s=65,
-                        color=color, zorder=5, label=label)
+            markers = axes.scatter(points[:, 0], points[:, 1], marker=marker, s=65,
+                                   color=color, zorder=5, label=label)
+            add_layer(label, markers)
     transformed_midpoints = result["transformed_midpoints"]
     if transformed_midpoints is not None and len(transformed_midpoints):
-        axes.scatter(
+        markers = axes.scatter(
             transformed_midpoints[:, 0], transformed_midpoints[:, 1], marker="o", s=65,
             color="magenta", zorder=6, label="Transformed midpoints",
         )
+        add_layer("Transformed midpoints", markers)
     transformed_ends = result["transformed_end_of_row_xyz"]
     if transformed_ends is not None and len(transformed_ends):
-        axes.scatter(
+        markers = axes.scatter(
             transformed_ends[:, 0], transformed_ends[:, 1], marker="^", s=65,
             color="lime", zorder=6, label="Transformed end-of-row locations",
         )
-    axes.legend(loc="upper right", fontsize=8)
-
-    if show_plot:
-        plt.show()
+        add_layer("Transformed end-of-row locations", markers)
 
     #%%
     # LiDAR field of view geometry
     lidar_origin, fov_rays = lidar_fov_geometry(gnss, heading, lidar_fov_angle_deg)
     lidar_offset = lidar_origin - np.array([gnss.x, gnss.y])
-    axes.scatter(
+    lidar_marker = axes.scatter(
         [lidar_origin[0]], [lidar_origin[1]], marker="o", s=40, color="cyan",
-        zorder=6, label="LiDAR origin (1 m forward of GNSS)",
+        zorder=6, label="LiDAR origin (1 m forward of KF)",
     )
+    add_layer("LiDAR origin (1 m forward of KF)", lidar_marker)
     for index, ray in enumerate(fov_rays):
         length = min(
             (15.0 - np.sign(component) * displacement) / abs(component)
             for component, displacement in zip(ray, lidar_offset) if abs(component) > 1e-12
         )
         endpoint = lidar_origin + length * ray
-        axes.plot(
+        fov_line, = axes.plot(
             [lidar_origin[0], endpoint[0]], [lidar_origin[1], endpoint[1]], color="cyan",
             linestyle="-", linewidth=2, zorder=5,
             label=f"LiDAR {lidar_fov_angle_deg:g} deg field of view" if index == 0 else None,
         )
-    axes.legend(loc="upper right", fontsize=8)
+        add_layer(f"LiDAR {lidar_fov_angle_deg:g} deg field of view", fov_line)
 
     # End-of-row limits
     origin, direction = result["origin"], result["direction"]
@@ -1381,15 +1519,15 @@ for timestamp_seconds in range(
         for offset, color, label in (
             (-start_point_max_end_of_row_distance, "lime",
              f"Before end-of-row: {start_point_max_end_of_row_distance:g} m (start-distance guide)"),
-            (max_distance_after_end_of_row, "orangered",
-             f"After end-of-row: {max_distance_after_end_of_row:g} m (cloud cutoff)"),
+            (MAX_DISTANCE_AFTER_END_OF_ROW, "orangered",
+             f"After end-of-row: {MAX_DISTANCE_AFTER_END_OF_ROW:g} m (cloud cutoff)"),
         ):
             limit_line = end_line + offset * direction
-            axes.plot(
+            limit, = axes.plot(
                 limit_line[:, 0], limit_line[:, 1], color=color, linestyle="--",
                 linewidth=1, zorder=5, label=label,
             )
-    axes.legend(loc="upper right", fontsize=8)
+            add_layer(label, limit)
 
     # end of row x axes
     all_xy = np.vstack((xyz[:, :2], ends[:, :2]))
@@ -1398,10 +1536,10 @@ for timestamp_seconds in range(
         extent = np.array([along.min() - 1, along.max() + 1])
         for index, boundary in enumerate(result["boundaries"]):
             line = origin + boundary * normal + extent[:, None] * direction
-            axes.plot(line[:, 0], line[:, 1], color="gray", linestyle="--",
-                    linewidth=1, alpha=1.0,
-                    label="End-of-row local X-axis" if index == 0 else None)
-    axes.legend(loc="upper right", fontsize=8)
+            axis_line, = axes.plot(line[:, 0], line[:, 1], color="gray", linestyle="--",
+                                   linewidth=1, alpha=1.0,
+                                   label="End-of-row local X-axis" if index == 0 else None)
+            add_layer("End-of-row local X-axis", axis_line)
 
 
     # RANSAC individual line fits and rejected points
@@ -1414,15 +1552,16 @@ for timestamp_seconds in range(
             for fit in result[key][:result["fit_count"]]:
                 if fit is not None:
                     line = fit["line_xy"]
-                    axes.plot(line[:, 0], line[:, 1], color="red", linestyle="-",
-                            linewidth=3, zorder=4, label=None if labeled else label)
+                    fit_line, = axes.plot(line[:, 0], line[:, 1], color="red", linestyle="-",
+                                          linewidth=3, zorder=4, label=None if labeled else label)
+                    add_layer(label, fit_line)
                     labeled = True
 
     rejected = result["ransac_outliers"]
     if len(rejected):
-        axes.scatter(rejected[:, 0], rejected[:, 1], s=1, color="red",alpha=0.6, zorder=4,
-                    label="Rejected points")
-    axes.legend(loc="upper right", fontsize=8)
+        rejected_markers = axes.scatter(rejected[:, 0], rejected[:, 1], s=1, color="red",
+                                        alpha=0.6, zorder=4, label="Rejected points")
+        add_layer("Rejected points", rejected_markers)
 
 
     # Common RANSAC
@@ -1435,10 +1574,10 @@ for timestamp_seconds in range(
             for fit in result[key][:result["fit_count"]]:
                 if fit is not None:
                     line = fit["line_xy"]
-                    axes.plot(line[:, 0], line[:, 1], color="yellow", linestyle="-",
-                            linewidth=3, zorder=4, label=None if labeled else label)
+                    fit_line, = axes.plot(line[:, 0], line[:, 1], color="yellow", linestyle="-",
+                                          linewidth=3, zorder=4, label=None if labeled else label)
+                    add_layer(label, fit_line)
                     labeled = True
-    axes.legend(loc="upper right", fontsize=8)
 
 
     # start of vines
@@ -1449,41 +1588,62 @@ for timestamp_seconds in range(
         selected = [entry for entry in result["segment_starts"] if entry[3] == density]
         if selected:
             points = np.asarray([entry[1] for entry in selected])
-            axes.scatter(points[:, 0], points[:, 1], marker=marker, s=110, color=color,
-                        edgecolors="black", zorder=6, label=label)
+            start_markers = axes.scatter(points[:, 0], points[:, 1], marker=marker, s=110,
+                                         color=color, edgecolors="black", zorder=6, label=label)
+            add_layer(label, start_markers)
             for index, point, _, _ in selected:
-                axes.annotate(str(index), point[:2], xytext=(5, 5),
-                            textcoords="offset points", color=color, zorder=7)
-    axes.legend(loc="upper right", fontsize=8)
+                annotation = axes.annotate(str(index), point[:2], xytext=(5, 5),
+                                           textcoords="offset points", color=color, zorder=7)
+                add_layer(label, annotation)
 
     if len(path_start_points):
-        axes.scatter(
+        entrance_markers = axes.scatter(
             path_start_points[:, 0], path_start_points[:, 1],
             marker="D", s=85, color="deepskyblue", edgecolors="black",
             zorder=7, label="LiDAR path entrances",
         )
+        add_layer("LiDAR path entrances", entrance_markers)
         for index, point in enumerate(path_start_points):
-            axes.annotate(
+            annotation = axes.annotate(
                 f"P{index}", point[:2], xytext=(5, -12),
                 textcoords="offset points", color="deepskyblue", zorder=8,
             )
+            add_layer("LiDAR path entrances", annotation)
     if nearest_gnss_to_path_xy is not None:
-        axes.plot(
+        entrance_distance, = axes.plot(
             [nearest_gnss_to_path_xy[0], nearest_path_entrance_xy[0]],
             [nearest_gnss_to_path_xy[1], nearest_path_entrance_xy[1]],
             color="deepskyblue", linestyle=":", linewidth=2, zorder=9,
-            label=f"Minimum GNSS-path-to-path-entrance: "
+            label=f"Minimum KF-path-to-path-entrance: "
                   f"{minimum_path_entrance_error_m:.2f} m",
         )
-    axes.legend(loc="upper right", fontsize=8)
+        add_layer(f"Minimum KF-path-to-path-entrance: {minimum_path_entrance_error_m:.2f} m",
+                  entrance_distance)
 
   
     # start line fit
     start_line = result["start_line_fit"]
     if start_line is not None:
         line = start_line["line_xy"]
-        axes.plot(line[:, 0], line[:, 1], color="magenta", linestyle="-.", linewidth=2.5,
-                zorder=5, label="Robust least-squares start line (at most one excluded)")
+        line_vector = line[1] - line[0]
+        line_length = np.linalg.norm(line_vector)
+        if line_length > 0:
+            line_direction = line_vector / line_length
+            plotted_line = np.vstack((
+                line[0] - sor_plot_extension_distance * line_direction,
+                line[1] + sor_plot_extension_distance * line_direction,
+            ))
+        else:
+            plotted_line = line
+        label = f"Robust least-squares start line (+/-{sor_plot_extension_distance:g} m plot extension)"
+        sor_line, = axes.plot(plotted_line[:, 0], plotted_line[:, 1], color="magenta",
+                              linestyle="-.", linewidth=2.5, zorder=5, label=label)
+        add_layer(label, sor_line)
+        xlim, ylim = axes.get_xlim(), axes.get_ylim()
+        axes.set_xlim(min(xlim[0], plotted_line[:, 0].min()),
+                      max(xlim[1], plotted_line[:, 0].max()))
+        axes.set_ylim(min(ylim[0], plotted_line[:, 1].min()),
+                      max(ylim[1], plotted_line[:, 1].max()))
 
 
 
@@ -1491,11 +1651,13 @@ for timestamp_seconds in range(
     # midpoints derived from EoR
     transform = result["start_midpoint_transform"]
     if transform is not None:
+        match_handle, = axes.plot([], [], color="white", linestyle=":")
+        add_layer("Start-to-midpoint matches", match_handle)
         for start, midpoint in zip(transform["start_points"], transform["midpoint_points"]):
-            axes.annotate("", xy=midpoint, xytext=start,
-                        arrowprops={"arrowstyle": "->", "color": "white", "linestyle": ":"},
-                        zorder=7)
-        axes.plot([], [], color="white", linestyle=":", label="Start-to-midpoint matches")
+            annotation = axes.annotate("", xy=midpoint, xytext=start,
+                                       arrowprops={"arrowstyle": "->", "color": "white", "linestyle": ":"},
+                                       zorder=7)
+            add_layer("Start-to-midpoint matches", annotation)
         status = (
             f"Heading: {transform['heading_error_deg']:+.3f} deg\n"
             f"X: {transform['x_error_m']:+.3f} m, Y: {transform['y_error_m']:+.3f} m\n"
@@ -1503,12 +1665,39 @@ for timestamp_seconds in range(
         )
     else:
         status = "No start-to-midpoint transform (insufficient valid starts/midpoints)"
-    axes.text(0.02, 0.02, status, transform=axes.transAxes, va="bottom",
-            bbox={"facecolor": "black", "alpha": 0.7}, zorder=8)
+    status_text = axes.text(0.02, 0.02, status, transform=axes.transAxes, va="bottom",
+                            bbox={"facecolor": "black", "alpha": 0.7}, zorder=8)
+    status_handle, = axes.plot([], [], color="white", linestyle="none", marker="s")
+    add_layer("Fit diagnostics", status_handle, status_text)
+    legend = add_interactive_legend(figure, axes, layers)
 
 
 
     if save_path is not None:
         figure.savefig(save_path)
+        save_interactive_html(figure, legend, layers, html_folder / Path(save_path).with_suffix(".html").name)
+    run_summary["frames"].append(make_frame_summary(
+        result, timestamp_seconds, len(clouds), max_gnss_offset_s,
+        {
+            "gnss_to_transformed_eor": {
+                "minimum_distance_m": minimum_error_m,
+                "gnss_position_xy": nearest_path_xy,
+                "target_position_xy": nearest_transformed_end_xy,
+                "gnss_timestamp_seconds": transformed_end_nearest_time_s,
+            },
+            "gnss_to_path_entrance": {
+                "minimum_distance_m": minimum_path_entrance_error_m,
+                "gnss_position_xy": nearest_gnss_to_path_xy,
+                "target_position_xy": nearest_path_entrance_xy,
+                "gnss_timestamp_seconds": entrance_nearest_time_s,
+            },
+        },
+    ))
+    write_run_summary(summary_path, run_summary)
     if show_plot:
-        plt.show()
+        from IPython.display import display
+        display(figure.canvas)
+    else:
+        plt.close(figure)
+
+save_separation_trend(results_folder, separation_samples, pose_label="KF")
